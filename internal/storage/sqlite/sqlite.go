@@ -538,16 +538,28 @@ func (s *Store) InboxSince(_ context.Context, project, agent string, cursor uint
 	return msgs, nil
 }
 
-func (s *Store) ThreadMessages(_ context.Context, project, threadID string, cursor uint64) ([]core.Message, error) {
+// Check each message before pagination. Thread and topic names can be shared
+// by unrelated conversations. Use the current addressees even for legacy IDs
+// whose previous versions left older recipient index entries behind.
+const participantFilter = ` AND (? = '' OR m.from_agent = ?
+	OR EXISTS (SELECT 1 FROM json_each(m.to_json) WHERE value = ?)
+	OR EXISTS (SELECT 1 FROM json_each(m.cc_json) WHERE value = ?)
+	OR EXISTS (SELECT 1 FROM json_each(m.bcc_json) WHERE value = ?))`
+
+func (s *Store) ThreadMessages(ctx context.Context, project, threadID string, cursor uint64) ([]core.Message, error) {
+	return s.ThreadMessagesFor(ctx, project, threadID, "", cursor)
+}
+
+func (s *Store) ThreadMessagesFor(ctx context.Context, project, threadID, reader string, cursor uint64) ([]core.Message, error) {
 	query := `SELECT MAX(i.cursor) AS cursor, m.project, m.message_id, m.thread_id, m.from_agent, m.to_json,
 		COALESCE(m.cc_json, '[]'), COALESCE(m.bcc_json, '[]'), COALESCE(m.subject, ''),
 		m.body, COALESCE(m.importance, ''), COALESCE(m.ack_required, 0), COALESCE(m.topic, ''), COALESCE(m.transport, 'async'), m.created_at, ''
 	 FROM inbox_index i
 	 JOIN messages m ON m.project = i.project AND m.message_id = i.message_id
-	 WHERE m.project = ? AND m.thread_id = ? AND i.cursor > ?
+	 WHERE m.project = ? AND m.thread_id = ? AND i.cursor > ?` + participantFilter + `
 	 GROUP BY m.message_id
 	 ORDER BY m.created_at ASC`
-	rows, err := s.db.Query(query, project, threadID, cursor)
+	rows, err := s.db.QueryContext(ctx, query, project, threadID, cursor, reader, reader, reader, reader, reader)
 	if err != nil {
 		return nil, fmt.Errorf("query thread: %w", err)
 	}
@@ -609,7 +621,11 @@ func (s *Store) ListThreads(_ context.Context, project, agent string, cursor uin
 	return out, nil
 }
 
-func (s *Store) TopicMessages(_ context.Context, project, topic string, cursor uint64, limit int) ([]core.Message, error) {
+func (s *Store) TopicMessages(ctx context.Context, project, topic string, cursor uint64, limit int) ([]core.Message, error) {
+	return s.TopicMessagesFor(ctx, project, topic, "", cursor, limit)
+}
+
+func (s *Store) TopicMessagesFor(ctx context.Context, project, topic, reader string, cursor uint64, limit int) ([]core.Message, error) {
 	if limit <= 0 {
 		limit = 100
 	}
@@ -617,14 +633,14 @@ func (s *Store) TopicMessages(_ context.Context, project, topic string, cursor u
 		limit = 1000
 	}
 	topic = strings.ToLower(strings.TrimSpace(topic))
-	rows, err := s.db.Query(
+	rows, err := s.db.QueryContext(ctx,
 		`SELECT m.rowid, m.project, m.message_id, m.thread_id, m.from_agent, m.to_json,
 			COALESCE(m.cc_json, '[]'), COALESCE(m.bcc_json, '[]'), COALESCE(m.subject, ''),
 			m.body, COALESCE(m.importance, ''), COALESCE(m.ack_required, 0), COALESCE(m.topic, ''), COALESCE(m.transport, 'async'), m.created_at, ''
 		 FROM messages m
-		 WHERE m.project = ? AND m.topic = ? AND m.rowid > ?
+		 WHERE m.project = ? AND m.topic = ? AND m.rowid > ?`+participantFilter+`
 		 ORDER BY m.rowid ASC LIMIT ?`,
-		project, topic, cursor, limit)
+		project, topic, cursor, reader, reader, reader, reader, reader, limit)
 	if err != nil {
 		return nil, fmt.Errorf("query topic messages: %w", err)
 	}
@@ -1110,7 +1126,7 @@ func (s *Store) UpdateAgentMetadata(_ context.Context, agentID string, meta map[
 
 	// Merge: existing keys preserved, incoming keys overwrite
 	existing := map[string]string{}
-	if err := json.Unmarshal([]byte(existingMetaJSON), &existing); err != nil {
+	if err := json.Unmarshal([]byte(existingMetaJSON), &existing); err != nil || existing == nil {
 		existing = map[string]string{}
 	}
 	for k, v := range meta {
@@ -2490,4 +2506,10 @@ func (s *Store) AgentForToken(_ context.Context, token string) (string, error) {
 		return "", fmt.Errorf("lookup agent token: %w", err)
 	}
 	return agentID, nil
+}
+
+func (s *Store) AgentProject(ctx context.Context, id string) (string, error) {
+	var project string
+	err := s.db.QueryRowContext(ctx, "SELECT project FROM agents WHERE id=?", id).Scan(&project)
+	return project, err
 }

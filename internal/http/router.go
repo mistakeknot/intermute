@@ -1,13 +1,16 @@
 package httpapi
 
-import "net/http"
+import (
+	"github.com/mistakeknot/intermute/internal/auth"
+	"net/http"
+)
 
 func NewRouter(svc *Service, wsHandler http.Handler, mw func(http.Handler) http.Handler) http.Handler {
 	mux := http.NewServeMux()
 	wrap := func(h http.HandlerFunc) http.Handler {
 		handler := http.Handler(h)
 		if mw != nil {
-			handler = mw(handler)
+			handler = mw(auth.BindProject(handler, svc.store.AgentProject))
 		}
 		return handler
 	}
@@ -30,7 +33,7 @@ func NewRouter(svc *Service, wsHandler http.Handler, mw func(http.Handler) http.
 	mux.Handle("/api/windows/", wrap(svc.handleWindowByID))
 	if wsHandler != nil {
 		if mw != nil {
-			mux.Handle("/ws/agents/", mw(wsHandler))
+			mux.Handle("/ws/agents/", mw(auth.BindProject(wsHandler, svc.store.AgentProject)))
 		} else {
 			mux.Handle("/ws/agents/", wsHandler)
 		}

@@ -1,6 +1,9 @@
 package httpapi
 
-import "net/http"
+import (
+	"github.com/mistakeknot/intermute/internal/auth"
+	"net/http"
+)
 
 // NewDomainRouter creates a router with both messaging and domain endpoints
 func NewDomainRouter(svc *DomainService, wsHandler http.Handler, mw func(http.Handler) http.Handler) http.Handler {
@@ -8,7 +11,7 @@ func NewDomainRouter(svc *DomainService, wsHandler http.Handler, mw func(http.Ha
 	wrap := func(h http.HandlerFunc) http.Handler {
 		handler := http.Handler(h)
 		if mw != nil {
-			handler = mw(handler)
+			handler = mw(auth.BindProject(handler, svc.store.AgentProject))
 		}
 		return handler
 	}
@@ -60,7 +63,7 @@ func NewDomainRouter(svc *DomainService, wsHandler http.Handler, mw func(http.Ha
 	// WebSocket
 	if wsHandler != nil {
 		if mw != nil {
-			mux.Handle("/ws/agents/", mw(wsHandler))
+			mux.Handle("/ws/agents/", mw(auth.BindProject(wsHandler, svc.store.AgentProject)))
 		} else {
 			mux.Handle("/ws/agents/", wsHandler)
 		}

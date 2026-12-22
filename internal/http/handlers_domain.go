@@ -75,7 +75,7 @@ func (s *DomainService) createSpec(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	info, _ := auth.FromContext(r.Context())
-	if info.Mode == auth.ModeAPIKey && spec.Project != info.Project {
+	if info.ProjectBound() && spec.Project != info.Project {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -132,7 +132,7 @@ func (s *DomainService) updateSpec(w http.ResponseWriter, r *http.Request, id st
 	}
 	spec.ID = id
 	info, _ := auth.FromContext(r.Context())
-	if info.Mode == auth.ModeAPIKey && spec.Project != info.Project {
+	if info.ProjectBound() && spec.Project != info.Project {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -195,7 +195,7 @@ func (s *DomainService) createEpic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	info, _ := auth.FromContext(r.Context())
-	if info.Mode == auth.ModeAPIKey && epic.Project != info.Project {
+	if info.ProjectBound() && epic.Project != info.Project {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -252,7 +252,7 @@ func (s *DomainService) updateEpic(w http.ResponseWriter, r *http.Request, id st
 	}
 	epic.ID = id
 	info, _ := auth.FromContext(r.Context())
-	if info.Mode == auth.ModeAPIKey && epic.Project != info.Project {
+	if info.ProjectBound() && epic.Project != info.Project {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -314,7 +314,7 @@ func (s *DomainService) createStory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	info, _ := auth.FromContext(r.Context())
-	if info.Mode == auth.ModeAPIKey && story.Project != info.Project {
+	if info.ProjectBound() && story.Project != info.Project {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -371,7 +371,7 @@ func (s *DomainService) updateStory(w http.ResponseWriter, r *http.Request, id s
 	}
 	story.ID = id
 	info, _ := auth.FromContext(r.Context())
-	if info.Mode == auth.ModeAPIKey && story.Project != info.Project {
+	if info.ProjectBound() && story.Project != info.Project {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -439,7 +439,7 @@ func (s *DomainService) createTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	info, _ := auth.FromContext(r.Context())
-	if info.Mode == auth.ModeAPIKey && task.Project != info.Project {
+	if info.ProjectBound() && task.Project != info.Project {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -497,7 +497,7 @@ func (s *DomainService) updateTask(w http.ResponseWriter, r *http.Request, id st
 	}
 	task.ID = id
 	info, _ := auth.FromContext(r.Context())
-	if info.Mode == auth.ModeAPIKey && task.Project != info.Project {
+	if info.ProjectBound() && task.Project != info.Project {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -604,7 +604,7 @@ func (s *DomainService) createInsight(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	info, _ := auth.FromContext(r.Context())
-	if info.Mode == auth.ModeAPIKey && insight.Project != info.Project {
+	if info.ProjectBound() && insight.Project != info.Project {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -723,7 +723,7 @@ func (s *DomainService) createSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	info, _ := auth.FromContext(r.Context())
-	if info.Mode == auth.ModeAPIKey && session.Project != info.Project {
+	if info.ProjectBound() && session.Project != info.Project {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -780,7 +780,7 @@ func (s *DomainService) updateSession(w http.ResponseWriter, r *http.Request, id
 	}
 	session.ID = id
 	info, _ := auth.FromContext(r.Context())
-	if info.Mode == auth.ModeAPIKey && session.Project != info.Project {
+	if info.ProjectBound() && session.Project != info.Project {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -867,7 +867,7 @@ func (s *DomainService) createCUJ(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	info, _ := auth.FromContext(r.Context())
-	if info.Mode == auth.ModeAPIKey && cuj.Project != info.Project {
+	if info.ProjectBound() && cuj.Project != info.Project {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -924,7 +924,7 @@ func (s *DomainService) updateCUJ(w http.ResponseWriter, r *http.Request, id str
 	}
 	cuj.ID = id
 	info, _ := auth.FromContext(r.Context())
-	if info.Mode == auth.ModeAPIKey && cuj.Project != info.Project {
+	if info.ProjectBound() && cuj.Project != info.Project {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}

@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -32,7 +33,7 @@ type Store interface {
 	AppendEvent(ctx context.Context, ev Event) (uint64, error)
 	AppendEvents(ctx context.Context, evs ...Event) ([]uint64, error)
 	InboxSince(ctx context.Context, project, agent string, cursor uint64, limit int) ([]core.Message, error)
-	ThreadMessages(ctx context.Context, project, threadID string, cursor uint64) ([]core.Message, error)
+	ThreadMessagesFor(ctx context.Context, project, threadID, reader string, cursor uint64) ([]core.Message, error)
 	ListThreads(ctx context.Context, project, agent string, cursor uint64, limit int) ([]ThreadSummary, error)
 	RegisterAgent(ctx context.Context, agent core.Agent) (core.Agent, error)
 	Heartbeat(ctx context.Context, project, agentID string) (core.Agent, error)
@@ -57,7 +58,7 @@ type Store interface {
 	HasReservationOverlap(ctx context.Context, project, agentA, agentB string) (bool, error)
 	IsThreadParticipant(ctx context.Context, project, threadID, agent string) (bool, error)
 	// Topic-based message discovery
-	TopicMessages(ctx context.Context, project, topic string, cursor uint64, limit int) ([]core.Message, error)
+	TopicMessagesFor(ctx context.Context, project, topic, reader string, cursor uint64, limit int) ([]core.Message, error)
 	// File reservations
 	Reserve(ctx context.Context, r core.Reservation) (*core.Reservation, error)
 	GetReservation(ctx context.Context, id string) (*core.Reservation, error)
@@ -87,6 +88,7 @@ type Store interface {
 	SetLiveTransportEnabled(ctx context.Context, enabled bool) error
 	// Agent token verification
 	AgentForToken(ctx context.Context, token string) (agentID string, err error)
+	AgentProject(ctx context.Context, agentID string) (string, error)
 }
 
 // InMemory is a minimal in-memory store for tests.
@@ -185,14 +187,18 @@ func (m *InMemory) InboxSince(_ context.Context, project, agent string, cursor u
 	return out, nil
 }
 
-func (m *InMemory) ThreadMessages(_ context.Context, project, threadID string, cursor uint64) ([]core.Message, error) {
+func visibleTo(msg core.Message, reader string) bool {
+	return reader == "" || msg.From == reader || slices.Contains(msg.To, reader) || slices.Contains(msg.CC, reader) || slices.Contains(msg.BCC, reader)
+}
+
+func (m *InMemory) ThreadMessagesFor(_ context.Context, project, threadID, reader string, cursor uint64) ([]core.Message, error) {
 	var out []core.Message
 	projectMsgs := m.messages[project]
 	if projectMsgs == nil {
 		return out, nil
 	}
 	for _, msg := range projectMsgs {
-		if msg.ThreadID == threadID && msg.Cursor > cursor {
+		if msg.ThreadID == threadID && msg.Cursor > cursor && visibleTo(msg, reader) {
 			out = append(out, msg)
 		}
 	}
@@ -222,7 +228,7 @@ func (m *InMemory) ListThreads(_ context.Context, project, agent string, cursor 
 		var lastMsg core.Message
 		var count int
 		for _, msg := range m.messages[project] {
-			if msg.ThreadID == threadID {
+			if msg.ThreadID == threadID && visibleTo(msg, agent) {
 				count++
 				if lastMsg.Cursor < msg.Cursor {
 					lastMsg = msg
@@ -282,6 +288,14 @@ func (m *InMemory) RegisterAgent(_ context.Context, agent core.Agent) (core.Agen
 	}
 	m.agents[agent.ID] = agent
 	return agent, nil
+}
+
+func (m *InMemory) AgentProject(_ context.Context, id string) (string, error) {
+	a, ok := m.agents[id]
+	if !ok {
+		return "", core.ErrNotFound
+	}
+	return a.Project, nil
 }
 
 // AgentForToken returns the agent ID bound to the given token.
@@ -434,10 +448,10 @@ func (m *InMemory) IsThreadParticipant(_ context.Context, project, threadID, age
 }
 
 // TopicMessages returns messages matching a topic, ordered by cursor.
-func (m *InMemory) TopicMessages(_ context.Context, project, topic string, cursor uint64, limit int) ([]core.Message, error) {
+func (m *InMemory) TopicMessagesFor(_ context.Context, project, topic, reader string, cursor uint64, limit int) ([]core.Message, error) {
 	var result []core.Message
 	for _, msg := range m.messages[project] {
-		if msg.Topic == topic && msg.Cursor > cursor {
+		if msg.Topic == topic && msg.Cursor > cursor && visibleTo(msg, reader) {
 			result = append(result, msg)
 		}
 	}

@@ -26,6 +26,35 @@ type Info struct {
 
 type contextKey struct{}
 
+// ProjectBound reports whether requests must stay in the authenticated project.
+func (i Info) ProjectBound() bool {
+	return i.Mode == ModeAPIKey || i.RequireAgentToken
+}
+
+// BindProject runs after authentication on both routers, including WebSockets.
+// A local caller's registration constrains its project even without a bearer key.
+func BindProject(next http.Handler, lookup func(context.Context, string) (string, error)) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		info, _ := FromContext(r.Context())
+		if info.RequireAgentToken {
+			project, err := lookup(r.Context(), info.AgentID)
+			if err != nil || project == "" || (info.Mode == ModeAPIKey && info.Project != project) {
+				writeForbidden(w, "registered project required")
+				return
+			}
+			for _, value := range r.URL.Query()["project"] {
+				if value != project {
+					writeForbidden(w, "project mismatch")
+					return
+				}
+			}
+			info.Project = project
+			r = r.WithContext(context.WithValue(r.Context(), contextKey{}, info))
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func FromContext(ctx context.Context) (Info, bool) {
 	v, ok := ctx.Value(contextKey{}).(Info)
 	return v, ok

@@ -67,6 +67,11 @@ func (e *contractEnv) call(t *testing.T, actor, path, body string, want int) str
 	if body != "" {
 		method = http.MethodPost
 	}
+	return e.request(t, method, actor, path, body, want)
+}
+
+func (e *contractEnv) request(t *testing.T, method, actor, path, body string, want int) string {
+	t.Helper()
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	req.RemoteAddr = "127.0.0.1:45678"
 	switch actor {

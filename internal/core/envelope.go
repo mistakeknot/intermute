@@ -2,6 +2,7 @@ package core
 
 import (
 	"fmt"
+	"net/url"
 	"strings"
 )
 
@@ -55,13 +56,19 @@ func sanitizeBody(body string) string {
 	return strings.Join(lines, "\n")
 }
 
+// Encode header values separately from body text. QueryEscape covers controls,
+// whitespace and field delimiters, but leaves runs of marker dashes intact.
+func envelopeField(value string) string {
+	return strings.ReplaceAll(url.QueryEscape(value), "---", "%2D%2D%2D")
+}
+
 // WrapEnvelope wraps body in the INTERMUTE-PEER envelope with sanitization.
 // Every live delivery path — tmux inject or hook surface — must emit
 // envelope-wrapped text so the recipient sees one canonical format.
 func WrapEnvelope(sender, threadID, body string) string {
 	return fmt.Sprintf(
 		"%s\n%s\n%s\n%s",
-		fmt.Sprintf(envelopeStartFmt, sender, threadID),
+		fmt.Sprintf(envelopeStartFmt, envelopeField(sender), envelopeField(threadID)),
 		envelopeHint,
 		sanitizeBody(body),
 		envelopeEnd,

@@ -154,7 +154,7 @@ func parseSendRequest(w http.ResponseWriter, r *http.Request) (sendMessageReques
 		w.WriteHeader(http.StatusForbidden)
 		return req, false
 	}
-	if info.Mode == auth.ModeAPIKey {
+	if info.ProjectBound() {
 		if strings.TrimSpace(req.Project) == "" {
 			w.WriteHeader(http.StatusBadRequest)
 			return req, false
@@ -597,6 +597,48 @@ func (s *Service) senderAllowedAuto(ctx context.Context, project, sender, recipi
 	return s.senderAllowed(ctx, project, sender, recipient, threadID)
 }
 
+func messageReader(w http.ResponseWriter, r *http.Request) (string, bool) {
+	info, _ := auth.FromContext(r.Context())
+	if !info.RequireAgentToken {
+		return "", true
+	}
+	for _, agent := range r.URL.Query()["agent"] {
+		if agent != info.AgentID {
+			w.WriteHeader(http.StatusForbidden)
+			return "", false
+		}
+	}
+	return info.AgentID, true
+}
+
+// A participant can poll past the end. A caller without any visible messages
+// receives the same refusal regardless of their supplied cursor.
+func messagePage(w http.ResponseWriter, reader string, cursor uint64, load func(uint64) ([]core.Message, error)) ([]core.Message, bool) {
+	page, err := load(cursor)
+	if err == nil && reader != "" && len(page) == 0 {
+		var first []core.Message
+		if cursor > 0 {
+			first, err = load(0)
+		}
+		if err == nil && len(first) == 0 {
+			w.WriteHeader(http.StatusForbidden)
+			return nil, false
+		}
+	}
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return nil, false
+	}
+	return page, true
+}
+
+func visibleBCC(info auth.Info, m core.Message) []string {
+	if info.RequireAgentToken && info.AgentID != m.From {
+		return nil
+	}
+	return m.BCC
+}
+
 func readBody(r *http.Request, m core.Message) string {
 	if r.URL.Query().Get("envelope") == "true" {
 		return core.WrapEnvelope(m.From, m.ThreadID, m.Body)
@@ -666,7 +708,7 @@ func (s *Service) handleInbox(w http.ResponseWriter, r *http.Request) {
 			From:        m.From,
 			To:          m.To,
 			CC:          m.CC,
-			BCC:         m.BCC,
+			BCC:         visibleBCC(info, m),
 			Subject:     m.Subject,
 			Topic:       m.Topic,
 			Body:        readBody(r, m),
@@ -872,7 +914,7 @@ func (s *Service) handleTopicMessages(w http.ResponseWriter, r *http.Request) {
 	topic := parts[1]
 
 	info, _ := auth.FromContext(r.Context())
-	if info.Mode == auth.ModeAPIKey {
+	if info.ProjectBound() {
 		if project != info.Project {
 			w.WriteHeader(http.StatusForbidden)
 			return
@@ -892,9 +934,14 @@ func (s *Service) handleTopicMessages(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	msgs, err := s.store.TopicMessages(r.Context(), project, topic, cursor, limit)
-	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
+	reader, ok := messageReader(w, r)
+	if !ok {
+		return
+	}
+	msgs, ok := messagePage(w, reader, cursor, func(after uint64) ([]core.Message, error) {
+		return s.store.TopicMessagesFor(r.Context(), project, topic, reader, after, limit)
+	})
+	if !ok {
 		return
 	}
 	lastCursor := cursor
@@ -910,7 +957,7 @@ func (s *Service) handleTopicMessages(w http.ResponseWriter, r *http.Request) {
 			From:        m.From,
 			To:          m.To,
 			CC:          m.CC,
-			BCC:         m.BCC,
+			BCC:         visibleBCC(info, m),
 			Subject:     m.Subject,
 			Topic:       m.Topic,
 			Body:        readBody(r, m),
@@ -962,7 +1009,7 @@ func (s *Service) handleBroadcast(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
-	if info.Mode == auth.ModeAPIKey {
+	if info.ProjectBound() {
 		if project == "" {
 			w.WriteHeader(http.StatusBadRequest)
 			return

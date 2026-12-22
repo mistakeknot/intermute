@@ -71,12 +71,12 @@ func (r *ResilientStore) InboxSince(ctx context.Context, project, agent string, 
 	return result, err
 }
 
-func (r *ResilientStore) ThreadMessages(ctx context.Context, project, threadID string, cursor uint64) ([]core.Message, error) {
+func (r *ResilientStore) ThreadMessagesFor(ctx context.Context, project, threadID, reader string, cursor uint64) ([]core.Message, error) {
 	var result []core.Message
 	err := r.cb.Execute(func() error {
 		return RetryOnDBLock(func() error {
 			var innerErr error
-			result, innerErr = r.inner.ThreadMessages(ctx, project, threadID, cursor)
+			result, innerErr = r.inner.ThreadMessagesFor(ctx, project, threadID, reader, cursor)
 			return innerErr
 		})
 	})
@@ -442,12 +442,12 @@ func (r *ResilientStore) IsThreadParticipant(ctx context.Context, project, threa
 	return result, err
 }
 
-func (r *ResilientStore) TopicMessages(ctx context.Context, project, topic string, cursor uint64, limit int) ([]core.Message, error) {
+func (r *ResilientStore) TopicMessagesFor(ctx context.Context, project, topic, reader string, cursor uint64, limit int) ([]core.Message, error) {
 	var result []core.Message
 	err := r.cb.Execute(func() error {
 		return RetryOnDBLock(func() error {
 			var innerErr error
-			result, innerErr = r.inner.TopicMessages(ctx, project, topic, cursor, limit)
+			result, innerErr = r.inner.TopicMessagesFor(ctx, project, topic, reader, cursor, limit)
 			return innerErr
 		})
 	})
@@ -964,6 +964,18 @@ func (r *ResilientStore) LookupWindowIdentity(ctx context.Context, project, wind
 		})
 	})
 	return result, err
+}
+
+func (r *ResilientStore) AgentProject(ctx context.Context, id string) (string, error) {
+	var project string
+	err := r.cb.Execute(func() error {
+		return RetryOnDBLock(func() error {
+			var err error
+			project, err = r.inner.AgentProject(ctx, id)
+			return err
+		})
+	})
+	return project, err
 }
 
 // AgentForToken returns the agent ID bound to the given registration token.
