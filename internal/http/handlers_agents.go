@@ -74,7 +74,7 @@ func (s *Service) handleListAgents(w http.ResponseWriter, r *http.Request) {
 	project := r.URL.Query().Get("project")
 	info, _ := auth.FromContext(r.Context())
 
-	if info.Mode == auth.ModeAPIKey {
+	if info.ProjectBound() {
 		if project == "" {
 			project = info.Project
 		} else if project != info.Project {
@@ -128,7 +128,7 @@ func (s *Service) handleListAgentPresence(w http.ResponseWriter, r *http.Request
 	activeBeadID := strings.TrimSpace(query.Get("active_bead_id"))
 
 	info, _ := auth.FromContext(r.Context())
-	if info.Mode == auth.ModeAPIKey {
+	if info.ProjectBound() {
 		if project == "" {
 			project = info.Project
 		} else if project != info.Project {
@@ -216,7 +216,13 @@ func (s *Service) handleRegisterAgent(w http.ResponseWriter, r *http.Request) {
 		req.Name = names.Generate()
 	}
 	info, _ := auth.FromContext(r.Context())
-	if info.Mode == auth.ModeAPIKey {
+	// Session reuse rotates the target's token. A session ID alone is
+	// insufficient proof of ownership when identities are enforced.
+	if info.RequireAgentToken && strings.TrimSpace(req.SessionID) != "" {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	if info.ProjectBound() {
 		if strings.TrimSpace(req.Project) == "" {
 			w.WriteHeader(http.StatusBadRequest)
 			return
@@ -283,6 +289,10 @@ func (s *Service) handleAgentSubpath(w http.ResponseWriter, r *http.Request) {
 	}
 	agentID := parts[0]
 	action := parts[1]
+	if info, _ := auth.FromContext(r.Context()); info.RequireAgentToken && agentID != info.AgentID {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
 
 	switch action {
 	case "heartbeat":
@@ -326,7 +336,7 @@ func (s *Service) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request, a
 	// Enforce project scoping for API key auth
 	var project string
 	info, _ := auth.FromContext(r.Context())
-	if info.Mode == auth.ModeAPIKey {
+	if info.ProjectBound() {
 		project = info.Project
 	}
 

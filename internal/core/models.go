@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"fmt"
 	"time"
 )
@@ -8,10 +9,16 @@ import (
 type EventType string
 
 const (
-	EventMessageCreated EventType = "message.created"
-	EventMessageAck     EventType = "message.ack"
-	EventMessageRead    EventType = "message.read"
-	EventAgentHeartbeat EventType = "agent.heartbeat"
+	EventMessageCreated   EventType = "message.created"
+	EventMessageAck       EventType = "message.ack"
+	EventMessageRead      EventType = "message.read"
+	EventMessageCompleted EventType = "message.completed"
+	EventAgentHeartbeat   EventType = "agent.heartbeat"
+)
+
+var (
+	ErrNotRecipient    = errors.New("not a message recipient")
+	ErrMessageConflict = errors.New("message ID or request key already in use")
 )
 
 type Attachment struct {
@@ -40,7 +47,29 @@ type Message struct {
 	Cursor      uint64
 }
 
+// DistinctRecipients preserves first occurrence and To, CC, BCC precedence.
+// Keep the original lists intact for hashing a keyed request.
+func (m Message) DistinctRecipients() Message {
+	seen := make(map[string]bool)
+	distinct := func(ids []string) []string {
+		var out []string
+		for _, id := range ids {
+			if !seen[id] {
+				out = append(out, id)
+				seen[id] = true
+			}
+		}
+		return out
+	}
+	m.To = distinct(m.To)
+	m.CC = distinct(m.CC)
+	m.BCC = distinct(m.BCC)
+	return m
+}
+
 type Event struct {
+	// Legacy permits the original unkeyed send and best-effort read/ack semantics.
+	Legacy    bool
 	ID        string
 	Type      EventType
 	Agent     string
@@ -69,10 +98,11 @@ type Agent struct {
 
 // RecipientStatus tracks read/ack status for a message recipient
 type RecipientStatus struct {
-	AgentID string     // Recipient agent name
-	Kind    string     // to, cc, or bcc
-	ReadAt  *time.Time // When the recipient read the message
-	AckAt   *time.Time // When the recipient acknowledged the message
+	AgentID     string     // Recipient agent name
+	Kind        string     // to, cc, or bcc
+	ReadAt      *time.Time // When the recipient read the message
+	AckAt       *time.Time // When the recipient acknowledged the message
+	CompletedAt *time.Time
 }
 
 // IsRead returns true if the recipient has read the message

@@ -42,6 +42,10 @@ func (s *Service) handleInboxPokeAction(w http.ResponseWriter, r *http.Request) 
 
 func (s *Service) listInboxPokes(w http.ResponseWriter, r *http.Request) {
 	project, agent, ok := inboxPokeScope(r)
+	if info, _ := auth.FromContext(r.Context()); info.RequireAgentToken && agent != info.AgentID {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
 	if !ok {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -69,6 +73,10 @@ func (s *Service) listInboxPokes(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) ackInboxPoke(w http.ResponseWriter, r *http.Request) {
 	project, agent, ok := inboxPokeScope(r)
+	if info, _ := auth.FromContext(r.Context()); info.RequireAgentToken && agent != info.AgentID {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
 	if !ok {
 		w.WriteHeader(http.StatusBadRequest)
 		return

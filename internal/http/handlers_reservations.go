@@ -103,10 +103,14 @@ func (s *Service) createReservation(w http.ResponseWriter, r *http.Request) {
 
 	info, _ := auth.FromContext(r.Context())
 	project := req.Project
+	if info.RequireAgentToken && req.AgentID != info.AgentID {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
 	if project == "" {
 		project = info.Project
 	}
-	if info.Mode == auth.ModeAPIKey && project != info.Project {
+	if info.ProjectBound() && project != info.Project {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -175,6 +179,9 @@ func (s *Service) listReservations(w http.ResponseWriter, r *http.Request) {
 
 	apiRes := make([]apiReservation, 0, len(reservations))
 	for _, r := range reservations {
+		if info.RequireAgentToken && r.Project != info.Project {
+			continue
+		}
 		apiRes = append(apiRes, toAPIReservation(r))
 	}
 
@@ -220,7 +227,7 @@ func (s *Service) releaseReservation(w http.ResponseWriter, r *http.Request, id 
 		return
 	}
 	info, _ := auth.FromContext(r.Context())
-	if reservation.AgentID != info.AgentID {
+	if reservation.AgentID != info.AgentID || (info.RequireAgentToken && reservation.Project != info.Project) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}

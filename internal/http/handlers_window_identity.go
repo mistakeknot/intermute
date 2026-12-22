@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mistakeknot/intermute/internal/auth"
 	"github.com/mistakeknot/intermute/internal/core"
 )
 
@@ -85,6 +86,13 @@ func (s *Service) handleWindowByID(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": "project query param required"})
 		return
 	}
+	if info, _ := auth.FromContext(r.Context()); info.RequireAgentToken {
+		wi, err := s.store.LookupWindowIdentity(r.Context(), project, windowUUID)
+		if err != nil || wi == nil || wi.AgentID != info.AgentID {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+	}
 	if err := s.store.ExpireWindowIdentity(r.Context(), project, windowUUID); err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
@@ -108,6 +116,10 @@ func (s *Service) upsertWindow(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": "project, window_uuid, and agent_id are required"})
+		return
+	}
+	if info, _ := auth.FromContext(r.Context()); info.RequireAgentToken && (req.AgentID != info.AgentID || req.Project != info.Project) {
+		w.WriteHeader(http.StatusForbidden)
 		return
 	}
 	if req.TmuxTarget != "" && !tmuxTargetPattern.MatchString(req.TmuxTarget) {

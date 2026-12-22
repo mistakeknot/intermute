@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/mistakeknot/intermute/internal/auth"
+	"github.com/mistakeknot/intermute/internal/core"
 )
 
 type threadSummaryJSON struct {
@@ -36,6 +37,11 @@ func (s *Service) handleListThreads(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	agent := strings.TrimSpace(r.URL.Query().Get("agent"))
+	if reader, ok := messageReader(w, r); !ok {
+		return
+	} else if reader != "" {
+		agent = reader
+	}
 	if agent == "" {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -78,7 +84,7 @@ func (s *Service) handleListThreads(w http.ResponseWriter, r *http.Request) {
 			LastCursor:   t.LastCursor,
 			MessageCount: t.MessageCount,
 			LastFrom:     t.LastFrom,
-			LastBody:     t.LastBody,
+			LastBody:     readBody(r, core.Message{From: t.LastFrom, ThreadID: t.ThreadID, Body: t.LastBody}),
 			LastAt:       t.LastAt.Format(time.RFC3339),
 		})
 	}
@@ -117,12 +123,16 @@ func (s *Service) handleThreadMessages(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	msgs, err := s.store.ThreadMessages(r.Context(), project, threadID, cursor)
-	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
+	reader, ok := messageReader(w, r)
+	if !ok {
 		return
 	}
-
+	msgs, ok := messagePage(w, reader, cursor, func(after uint64) ([]core.Message, error) {
+		return s.store.ThreadMessagesFor(r.Context(), project, threadID, reader, after)
+	})
+	if !ok {
+		return
+	}
 	var lastCursor uint64
 	apiMsgs := make([]apiMessage, 0, len(msgs))
 	for _, m := range msgs {
@@ -132,7 +142,7 @@ func (s *Service) handleThreadMessages(w http.ResponseWriter, r *http.Request) {
 			Project:   m.Project,
 			From:      m.From,
 			To:        m.To,
-			Body:      m.Body,
+			Body:      readBody(r, m),
 			CreatedAt: m.CreatedAt.Format(time.RFC3339Nano),
 			Cursor:    m.Cursor,
 		})

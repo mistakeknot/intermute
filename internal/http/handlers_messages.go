@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -12,9 +13,11 @@ import (
 	"github.com/google/uuid"
 	"github.com/mistakeknot/intermute/internal/auth"
 	"github.com/mistakeknot/intermute/internal/core"
+	"github.com/mistakeknot/intermute/internal/storage"
 )
 
 type sendMessageRequest struct {
+	RequestKey       string             `json:"request_key,omitempty"`
 	ID               string             `json:"id"`
 	ThreadID         string             `json:"thread_id"`
 	Project          string             `json:"project"`
@@ -44,6 +47,7 @@ type policyDeniedResponse struct {
 }
 
 type apiMessage struct {
+	State       string   `json:"state,omitempty"`
 	ID          string   `json:"id"`
 	ThreadID    string   `json:"thread_id"`
 	Project     string   `json:"project"`
@@ -93,12 +97,30 @@ func (s *Service) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	project := strings.TrimSpace(req.Project)
 
+	if req.RequestKey != "" && (strings.TrimSpace(req.RequestKey) == "" || core.TransportOrDefault(req.Transport) != core.TransportAsync) {
+		http.Error(w, "request_key requires async transport and a nonempty key", http.StatusBadRequest)
+		return
+	}
 	transport := s.resolveTransport(ctx, req.Transport)
 	if !core.ValidTransport(transport) {
 		http.Error(w, "invalid transport", http.StatusBadRequest)
 		return
 	}
 
+	requested := buildSendMessage(req, project, transport, allowedRecipients{To: req.To, CC: req.CC, BCC: req.BCC})
+	if req.RequestKey != "" {
+		store, ok := s.store.(storage.KeyedMessageStore)
+		if !ok {
+			w.WriteHeader(http.StatusNotImplemented)
+			return
+		}
+		receipt, err := store.LookupMessageReceipt(ctx, requested, req.RequestKey)
+		if finishReplay(w, receipt, err) {
+			return
+		}
+		distinct := requested.DistinctRecipients()
+		req.To, req.CC, req.BCC = distinct.To, distinct.CC, distinct.BCC
+	}
 	allowed, ok := s.resolveAllowedRecipients(ctx, w, project, req, transport)
 	if !ok {
 		return
@@ -119,14 +141,15 @@ func (s *Service) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	msg := buildSendMessage(req, project, transport, allowed)
+	msg := requested
+	msg.To, msg.CC, msg.BCC = allowed.To, allowed.CC, allowed.BCC
 	deliveries, pokeEvents := s.deliverLive(ctx, project, msg, transport, plans)
 
 	if transport == core.TransportLive {
 		s.respondLive(w, ctx, pokeEvents, deliveries, allowed.Denied)
 		return
 	}
-	s.respondDurable(w, ctx, project, msg, pokeEvents, deliveries, allowed.Denied)
+	s.respondDurable(w, ctx, project, msg, requested, req.RequestKey, pokeEvents, deliveries, allowed.Denied)
 }
 
 // parseSendRequest decodes the request body, runs API-key authz, and writes
@@ -142,7 +165,11 @@ func parseSendRequest(w http.ResponseWriter, r *http.Request) (sendMessageReques
 		return req, false
 	}
 	info, _ := auth.FromContext(r.Context())
-	if info.Mode == auth.ModeAPIKey {
+	if info.RequireAgentToken && info.AgentID != req.From {
+		w.WriteHeader(http.StatusForbidden)
+		return req, false
+	}
+	if info.ProjectBound() {
 		if strings.TrimSpace(req.Project) == "" {
 			w.WriteHeader(http.StatusBadRequest)
 			return req, false
@@ -283,19 +310,55 @@ func (s *Service) respondLive(w http.ResponseWriter, ctx context.Context, pokeEv
 	})
 }
 
-// respondDurable writes the HTTP response for transport in {async, both}.
-// Durable message + poke events commit atomically via AppendEvents.
-func (s *Service) respondDurable(w http.ResponseWriter, ctx context.Context, project string, msg core.Message, pokeEvents []core.Event, deliveries map[string]string, denied []string) {
-	events := []core.Event{{Type: core.EventMessageCreated, Project: project, Message: msg}}
-	events = append(events, pokeEvents...)
-	cursors, err := s.store.AppendEvents(ctx, events...)
+// Return the original delivery result without consulting current policy or
+// repeating any live or notification side effects.
+func finishReplay(w http.ResponseWriter, receipt storage.MessageReceipt, err error) bool {
+	if errors.Is(err, core.ErrMessageConflict) {
+		w.WriteHeader(http.StatusConflict)
+		return true
+	}
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
-		return
+		return true
 	}
-	cursor := uint64(0)
-	if len(cursors) > 0 {
-		cursor = cursors[0]
+	if !receipt.Replay {
+		return false
+	}
+	deliveries := make(map[string]string, len(receipt.To))
+	for _, id := range receipt.To {
+		deliveries[id] = "async"
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(sendMessageResponse{MessageID: receipt.MessageID, Cursor: receipt.Cursor, Denied: receipt.Denied, Delivery: collapseDeliveries(deliveries)})
+	return true
+}
+
+// respondDurable writes the HTTP response for transport in {async, both}.
+// Keyed async messages commit with their receipt. Other durable sends
+// commit with any associated poke events.
+func (s *Service) respondDurable(w http.ResponseWriter, ctx context.Context, project string, msg, requested core.Message, requestKey string, pokeEvents []core.Event, deliveries map[string]string, denied []string) {
+	var receipt storage.MessageReceipt
+	var err error
+	if requestKey != "" {
+		store, ok := s.store.(storage.KeyedMessageStore)
+		if !ok {
+			w.WriteHeader(http.StatusNotImplemented)
+			return
+		}
+		receipt, err = store.CommitKeyedMessage(ctx, requested, msg, requestKey)
+	} else {
+		info, _ := auth.FromContext(ctx)
+		events := []core.Event{{Type: core.EventMessageCreated, Project: project, Message: msg, Legacy: !info.RequireAgentToken}}
+		events = append(events, pokeEvents...)
+		var cursors []uint64
+		cursors, err = s.store.AppendEvents(ctx, events...)
+		receipt.MessageID = msg.ID
+		if len(cursors) > 0 {
+			receipt.Cursor = cursors[0]
+		}
+	}
+	if finishReplay(w, receipt, err) {
+		return
 	}
 	if s.bus != nil {
 		for _, agent := range msg.To {
@@ -303,15 +366,15 @@ func (s *Service) respondDurable(w http.ResponseWriter, ctx context.Context, pro
 				"type":       string(core.EventMessageCreated),
 				"project":    project,
 				"message_id": msg.ID,
-				"cursor":     cursor,
+				"cursor":     receipt.Cursor,
 				"agent":      agent,
 			})
 		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(sendMessageResponse{
-		MessageID: msg.ID,
-		Cursor:    cursor,
+		MessageID: receipt.MessageID,
+		Cursor:    receipt.Cursor,
 		Denied:    denied,
 		Delivery:  collapseDeliveries(deliveries),
 	})
@@ -568,31 +631,86 @@ func (s *Service) senderAllowedAuto(ctx context.Context, project, sender, recipi
 	return s.senderAllowed(ctx, project, sender, recipient, threadID)
 }
 
+func messageReader(w http.ResponseWriter, r *http.Request) (string, bool) {
+	info, _ := auth.FromContext(r.Context())
+	if !info.RequireAgentToken {
+		return "", true
+	}
+	for _, agent := range r.URL.Query()["agent"] {
+		if agent != info.AgentID {
+			w.WriteHeader(http.StatusForbidden)
+			return "", false
+		}
+	}
+	return info.AgentID, true
+}
+
+// A participant can poll past the end. A caller without any visible messages
+// receives the same refusal regardless of their supplied cursor.
+func messagePage(w http.ResponseWriter, reader string, cursor uint64, load func(uint64) ([]core.Message, error)) ([]core.Message, bool) {
+	page, err := load(cursor)
+	if err == nil && reader != "" && len(page) == 0 {
+		var first []core.Message
+		if cursor > 0 {
+			first, err = load(0)
+		}
+		if err == nil && len(first) == 0 {
+			w.WriteHeader(http.StatusForbidden)
+			return nil, false
+		}
+	}
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return nil, false
+	}
+	return page, true
+}
+
+func visibleBCC(info auth.Info, m core.Message) []string {
+	if info.RequireAgentToken && info.AgentID != m.From {
+		return nil
+	}
+	return m.BCC
+}
+
+func readBody(r *http.Request, m core.Message) string {
+	if r.URL.Query().Get("envelope") == "true" {
+		return core.WrapEnvelope(m.From, m.ThreadID, m.Body)
+	}
+	return m.Body
+}
+
 func (s *Service) handleInbox(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	// Check if this is a counts request: /api/inbox/{agent}/counts
 	path := strings.TrimPrefix(r.URL.Path, "/api/inbox/")
-	if strings.HasSuffix(path, "/counts") {
-		s.handleInboxCounts(w, r)
-		return
-	}
-	// Check if this is a stale-acks request: /api/inbox/{agent}/stale-acks
-	if strings.HasSuffix(path, "/stale-acks") {
-		s.handleStaleAcks(w, r)
-		return
-	}
-	agent := strings.Trim(path, "/")
+	agent, action, _ := strings.Cut(strings.Trim(path, "/"), "/")
 	if agent == "" {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
 	info, _ := auth.FromContext(r.Context())
+	if info.RequireAgentToken && agent != info.AgentID {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
 	project := info.Project
 	if project == "" {
 		project = strings.TrimSpace(r.URL.Query().Get("project"))
+	}
+	switch action {
+	case "counts":
+		s.handleInboxCounts(w, r, project, agent)
+		return
+	case "stale-acks":
+		s.handleStaleAcks(w, r, project, agent)
+		return
+	case "":
+	default:
+		w.WriteHeader(http.StatusNotFound)
+		return
 	}
 	cursor := uint64(0)
 	if v := r.URL.Query().Get("since_cursor"); v != "" {
@@ -624,10 +742,11 @@ func (s *Service) handleInbox(w http.ResponseWriter, r *http.Request) {
 			From:        m.From,
 			To:          m.To,
 			CC:          m.CC,
-			BCC:         m.BCC,
+			BCC:         visibleBCC(info, m),
 			Subject:     m.Subject,
 			Topic:       m.Topic,
-			Body:        m.Body,
+			Body:        readBody(r, m),
+			State:       m.Status,
 			Importance:  m.Importance,
 			AckRequired: m.AckRequired,
 			CreatedAt:   m.CreatedAt.Format(time.RFC3339Nano),
@@ -643,26 +762,7 @@ type inboxCountsResponse struct {
 	Unread int `json:"unread"`
 }
 
-func (s *Service) handleInboxCounts(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		return
-	}
-	// Path: /api/inbox/{agent}/counts
-	path := strings.TrimPrefix(r.URL.Path, "/api/inbox/")
-	path = strings.TrimSuffix(path, "/counts")
-	agent := strings.Trim(path, "/")
-	if agent == "" {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	info, _ := auth.FromContext(r.Context())
-	project := info.Project
-	if project == "" {
-		project = strings.TrimSpace(r.URL.Query().Get("project"))
-	}
-
+func (s *Service) handleInboxCounts(w http.ResponseWriter, r *http.Request, project, agent string) {
 	total, unread, err := s.store.InboxCounts(r.Context(), project, agent)
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -695,26 +795,7 @@ type staleAcksResponse struct {
 	Messages   []staleAckItem `json:"messages"`
 }
 
-func (s *Service) handleStaleAcks(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		return
-	}
-	// Path: /api/inbox/{agent}/stale-acks
-	path := strings.TrimPrefix(r.URL.Path, "/api/inbox/")
-	path = strings.TrimSuffix(path, "/stale-acks")
-	agent := strings.Trim(path, "/")
-	if agent == "" {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	info, _ := auth.FromContext(r.Context())
-	project := info.Project
-	if project == "" {
-		project = strings.TrimSpace(r.URL.Query().Get("project"))
-	}
-
+func (s *Service) handleStaleAcks(w http.ResponseWriter, r *http.Request, project, agent string) {
 	ttlSeconds := 1800 // Default: 30 minutes
 	if v := r.URL.Query().Get("ttl_seconds"); v != "" {
 		if parsed, err := strconv.Atoi(v); err == nil && parsed >= 0 {
@@ -743,7 +824,7 @@ func (s *Service) handleStaleAcks(w http.ResponseWriter, r *http.Request) {
 			From:       sa.Message.From,
 			To:         sa.Message.To,
 			Subject:    sa.Message.Subject,
-			Body:       sa.Message.Body,
+			Body:       readBody(r, sa.Message),
 			CreatedAt:  sa.Message.CreatedAt.Format(time.RFC3339Nano),
 			Kind:       sa.Kind,
 			AgeSeconds: sa.AgeSeconds,
@@ -766,6 +847,7 @@ func (s *Service) handleStaleAcks(w http.ResponseWriter, r *http.Request) {
 }
 
 type messageActionRequest struct {
+	State string `json:"state"`
 	Agent string `json:"agent"` // Agent performing the action
 }
 
@@ -782,41 +864,61 @@ func (s *Service) handleMessageAction(w http.ResponseWriter, r *http.Request) {
 	}
 	msgID := parts[0]
 	action := parts[1]
+	limitBody(w, r)
+	info, _ := auth.FromContext(r.Context())
+	legacy := !info.RequireAgentToken && (action == "ack" || action == "read")
+	var req messageActionRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) && !legacy {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	project := info.Project
+	if project == "" {
+		project = strings.TrimSpace(r.URL.Query().Get("project"))
+	}
+	queryAgent := r.URL.Query().Get("agent")
+	agentID := req.Agent
+	if agentID == "" {
+		agentID = queryAgent
+	}
+	if info.RequireAgentToken {
+		if (req.Agent != "" && req.Agent != info.AgentID) || (queryAgent != "" && queryAgent != info.AgentID) {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		agentID = info.AgentID
+	}
 	var evType core.EventType
 	switch action {
 	case "ack":
 		evType = core.EventMessageAck
 	case "read":
 		evType = core.EventMessageRead
+	case "state":
+		if agentID == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		switch req.State {
+		case "read":
+			evType = core.EventMessageRead
+		case "accepted":
+			evType = core.EventMessageAck
+		case "completed":
+			evType = core.EventMessageCompleted
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 	default:
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
-	info, _ := auth.FromContext(r.Context())
-	project := info.Project
-	if project == "" {
-		project = strings.TrimSpace(r.URL.Query().Get("project"))
+	_, err := s.store.AppendEvent(r.Context(), core.Event{Type: evType, Agent: agentID, Project: project, Legacy: legacy, Message: core.Message{ID: msgID, Project: project}})
+	if errors.Is(err, core.ErrNotRecipient) {
+		w.WriteHeader(http.StatusForbidden)
+		return
 	}
-
-	// Parse request body to get agent ID (if provided)
-	var req messageActionRequest
-	_ = json.NewDecoder(r.Body).Decode(&req)
-	agentID := req.Agent
-	if agentID == "" {
-		agentID = r.URL.Query().Get("agent")
-	}
-
-	// Update per-recipient tracking if agent ID is provided
-	if agentID != "" {
-		switch action {
-		case "read":
-			_ = s.store.MarkRead(r.Context(), project, msgID, agentID)
-		case "ack":
-			_ = s.store.MarkAck(r.Context(), project, msgID, agentID)
-		}
-	}
-
-	_, err := s.store.AppendEvent(r.Context(), core.Event{Type: evType, Agent: agentID, Project: project, Message: core.Message{ID: msgID, Project: project}})
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
@@ -847,7 +949,7 @@ func (s *Service) handleTopicMessages(w http.ResponseWriter, r *http.Request) {
 	topic := parts[1]
 
 	info, _ := auth.FromContext(r.Context())
-	if info.Mode == auth.ModeAPIKey {
+	if info.ProjectBound() {
 		if project != info.Project {
 			w.WriteHeader(http.StatusForbidden)
 			return
@@ -867,9 +969,14 @@ func (s *Service) handleTopicMessages(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	msgs, err := s.store.TopicMessages(r.Context(), project, topic, cursor, limit)
-	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
+	reader, ok := messageReader(w, r)
+	if !ok {
+		return
+	}
+	msgs, ok := messagePage(w, reader, cursor, func(after uint64) ([]core.Message, error) {
+		return s.store.TopicMessagesFor(r.Context(), project, topic, reader, after, limit)
+	})
+	if !ok {
 		return
 	}
 	lastCursor := cursor
@@ -885,10 +992,10 @@ func (s *Service) handleTopicMessages(w http.ResponseWriter, r *http.Request) {
 			From:        m.From,
 			To:          m.To,
 			CC:          m.CC,
-			BCC:         m.BCC,
+			BCC:         visibleBCC(info, m),
 			Subject:     m.Subject,
 			Topic:       m.Topic,
-			Body:        m.Body,
+			Body:        readBody(r, m),
 			Importance:  m.Importance,
 			AckRequired: m.AckRequired,
 			CreatedAt:   m.CreatedAt.Format(time.RFC3339Nano),
@@ -933,7 +1040,11 @@ func (s *Service) handleBroadcast(w http.ResponseWriter, r *http.Request) {
 
 	info, _ := auth.FromContext(r.Context())
 	project := strings.TrimSpace(req.Project)
-	if info.Mode == auth.ModeAPIKey {
+	if info.RequireAgentToken && info.AgentID != req.From {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	if info.ProjectBound() {
 		if project == "" {
 			w.WriteHeader(http.StatusBadRequest)
 			return

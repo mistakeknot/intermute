@@ -6,6 +6,26 @@
   200 after committing a change to a single probe row, or 503 on storage
   failure or timeout (750 ms). Each successful check writes to the database.
 
+## Authentication
+
+The default configuration trusts local callers. Set
+`default_policy.allow_localhost_without_auth` to `false` to require a project
+bearer key locally as well as remotely. The separate
+`default_policy.require_agent_token` switch defaults to `false`.
+
+With strict mode enabled, send the registration's `agent_id` in `X-Agent-ID`
+and its `token` in `X-Agent-Token` on every authenticated route. Missing,
+unknown or mismatched credentials return 403. Register the first agents in
+a named project before enabling strict mode. Strict registration itself requires
+an authenticated agent in that project and rejects caller-supplied session IDs.
+The project in a bearer key, query, path or message must agree with the registration.
+
+An operator can instead send `Authorization: Bearer <digest-key>` alone on
+`GET /api/inbox/{agent}/stale-acks`. Configure these credentials under
+`projects.<project>.digest_keys`. Each must be distinct from project keys
+and other digest keys. The server restricts this role to that project's
+stale acknowledgments, including their message bodies.
+
 ## Agent Management
 
 - `POST /api/agents` -- Register agent (auto-generates Culture ship name if none provided)
@@ -15,6 +35,9 @@
 - `PATCH /api/agents/{id}/metadata` -- Merge metadata keys (PATCH semantics: incoming keys overwrite, absent keys preserved)
 - `GET /api/agents/{id}/policy` -- Get contact policy
 - `POST /api/agents/{id}/policy` -- Set contact policy (open, auto, contacts_only, block_all)
+
+Strict mode scopes the directory and presence to the registered project.
+Heartbeat, metadata and policy routes require the caller's own agent ID.
 
 ### Agent presence
 
@@ -66,13 +89,62 @@ Notes:
 - `POST /api/inbox/pokes/{message_id}/ack?project=...&agent=...` -- Mark a poke as surfaced
 - `POST /api/messages/{id}/ack` -- Acknowledge message (body: `{"agent": "..."}`)
 - `POST /api/messages/{id}/read` -- Mark as read (body: `{"agent": "..."}`)
+- `POST /api/messages/{id}/state` -- Advance the recipient state
 - `POST /api/broadcast` -- Broadcast to all project agents (rate-limited: 10/min/sender)
 - `GET /api/topics/{project}/{topic}?since_cursor=...&limit=...` -- Topic-based message discovery
+
+### Async retries
+
+An example request body for `POST /api/messages` follows.
+
+```json
+{"project":"example","from":"sender","to":["recipient"],"body":"Review the change","transport":"async","request_key":"review-1","ack_required":true}
+```
+
+Use registered IDs in strict mode. The sender must match the caller for sends
+and broadcasts. A nonempty `request_key` is valid only for async delivery,
+which is the default. Each project, sender and distinct requested recipient
+has its own key space. Repeated addresses are delivered once, with precedence
+in the order `to`, `cc`, `bcc`.
+
+Retry the original request, including recipient order and roles. The response
+reuses the original `message_id`, `cursor`, delivery outcome and denied list.
+The server checks the receipt before applying current contact policies.
+A different body, metadata or recipient list with an overlapping key returns
+409. A fully denied new request returns 403 and creates no receipt.
+Unkeyed sends with strict mode off retain the legacy update behavior for
+existing unkeyed IDs. Keyed messages cannot be overwritten by resending an ID.
+
+### Recipient state and formatting
+
+Each inbox item starts in `recorded`. Post `{"state":"read"}`,
+`{"state":"accepted"}` or `{"state":"completed"}` to
+`/api/messages/{id}/state`. Later milestones include earlier ones.
+Repeated or earlier actions cannot lower the state. The legacy `/read` and
+`/ack` routes correspond to read and accepted. Stale acknowledgments include
+unaccepted `ack_required` messages older than the requested TTL. Use
+`ttl_seconds=0` for all outstanding items.
+
+In strict mode only the authenticated recipient may act. Any supplied
+`agent` must match. Otherwise supply the recipient as `agent` in the body
+or query and specify `project` when using local access. Legacy read and ack
+calls outside strict mode remain best effort. A 200 alone does not prove
+that a recipient record changed.
+
+Set `envelope=true` to wrap `body` in inbox, stale acknowledgment, thread
+and topic responses, and `last_body` in thread lists. The envelope escapes
+header delimiters and body markers. Other JSON fields retain their original
+values. Fetching messages never advances their state.
 
 ## Threads
 
 - `GET /api/threads?agent=...&cursor=...&limit=...` -- List threads (DESC by last_cursor, default limit 50)
 - `GET /api/threads/{thread_id}?cursor=...` -- Fetch thread messages
+
+In strict mode the thread list uses the caller's ID. Thread and topic reads
+include only messages the caller sent or received, including copies.
+A conflicting `agent` query or lack of participation returns 403. Only
+the sender can see the BCC list. Filtering precedes pagination.
 
 ## File Reservations
 

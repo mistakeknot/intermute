@@ -15,16 +15,20 @@ const defaultKeysFile = "intermute.keys.yaml"
 type keysFile struct {
 	DefaultPolicy struct {
 		AllowLocalhostWithoutAuth *bool `yaml:"allow_localhost_without_auth"`
+		RequireAgentToken         bool  `yaml:"require_agent_token,omitempty"`
 	} `yaml:"default_policy"`
 	Projects map[string]projectKeys `yaml:"projects"`
 }
 
 type projectKeys struct {
-	Keys []string `yaml:"keys"`
+	Keys       []string `yaml:"keys"`
+	DigestKeys []string `yaml:"digest_keys,omitempty"`
 }
 
 type Keyring struct {
 	AllowLocalhostWithoutAuth bool
+	RequireAgentToken         bool
+	digestProjects            map[string]string
 	keyToProject              map[string]string
 }
 
@@ -64,6 +68,8 @@ func LoadKeyring(path string) (*Keyring, error) {
 	}
 	ring := &Keyring{
 		AllowLocalhostWithoutAuth: true,
+		RequireAgentToken:         cfg.DefaultPolicy.RequireAgentToken,
+		digestProjects:            make(map[string]string),
 		keyToProject:              make(map[string]string),
 	}
 	if cfg.DefaultPolicy.AllowLocalhostWithoutAuth != nil {
@@ -76,9 +82,20 @@ func LoadKeyring(path string) (*Keyring, error) {
 				continue
 			}
 			if existing, ok := ring.keyToProject[key]; ok && existing != project {
-				return nil, fmt.Errorf("key reused across projects: %q", key)
+				return nil, errors.New("key reused across projects")
 			}
 			ring.keyToProject[key] = project
+		}
+	}
+	for project, keys := range cfg.Projects {
+		for _, key := range keys.DigestKeys {
+			key = strings.TrimSpace(key)
+			_, ordinary := ring.keyToProject[key]
+			_, duplicate := ring.digestProjects[key]
+			if key == "" || strings.TrimSpace(project) == "" || ordinary || duplicate {
+				return nil, errors.New("digest keys require a project and a distinct nonempty key")
+			}
+			ring.digestProjects[key] = project
 		}
 	}
 	return ring, nil
