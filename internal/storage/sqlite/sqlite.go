@@ -50,25 +50,23 @@ func New(path string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return nil, fmt.Errorf("create db dir: %w", err)
 	}
-	db, err := sql.Open("sqlite", path)
+	// busy_timeout is connection-local. Apply it on replacement connections too.
+	sep := "?"
+	if strings.Contains(path, "?") {
+		sep = "&"
+	}
+	db, err := sql.Open("sqlite", path+sep+"_pragma=busy_timeout(5000)")
 	if err != nil {
 		return nil, fmt.Errorf("open db: %w", err)
 	}
-	// SQLite is single-writer; serialize through one connection. WAL keeps
-	// concurrent readers unblocked, and busy_timeout makes any contended
-	// write wait up to 5s rather than returning SQLITE_BUSY immediately —
-	// which is what previously left orphaned .db-journal files locking the
-	// DB across daemon restarts. Matches the race-test helper at race_test.go:17.
+	// Serialize writers. WAL lets readers coexist with a committing writer.
 	db.SetMaxOpenConns(1)
 	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("enable WAL: %w", err)
 	}
-	if _, err := db.Exec("PRAGMA busy_timeout=5000"); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("set busy_timeout: %w", err)
-	}
 	if err := applySchema(db); err != nil {
+		_ = db.Close()
 		return nil, err
 	}
 	return &Store{db: &queryLogger{inner: db}}, nil
@@ -2103,16 +2101,63 @@ func (s *Store) SweepExpired(_ context.Context, expiredBefore time.Time, heartbe
 	return s.scanReservations(rows)
 }
 
-// Ping verifies the DB is reachable and responsive by running a trivial
-// query. Returns an error if the DB cannot be queried within ctx's deadline.
-// Used by handleHealth so /health reflects actual DB liveness, not just
-// whether the process is alive.
+// Ping must acquire the service's writer and commit a change. A read can
+// succeed even when another process has held the write lock indefinitely.
 func (s *Store) Ping(ctx context.Context) error {
-	if ql, ok := s.db.(*queryLogger); ok {
-		var one int
-		return ql.inner.QueryRowContext(ctx, "SELECT 1").Scan(&one)
+	ql, ok := s.db.(*queryLogger)
+	if !ok {
+		return fmt.Errorf("store backed by unexpected handle type")
 	}
-	return fmt.Errorf("store backed by unexpected handle type")
+	conn, err := ql.inner.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	// SQLite lock waits and fsync may outlast context cancellation. Only
+	// start a worker after acquiring the sole connection, so a stalled
+	// disk cannot accumulate workers. Finish cleanup even if HTTP times out.
+	done := make(chan error, 1)
+	go func() {
+		err := probeWrite(conn)
+		conn.Close()
+		done <- err
+	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case err := <-done:
+		return err
+	}
+}
+
+func probeWrite(conn *sql.Conn) (err error) {
+	ctx := context.Background()
+	// Don't tie up the writer for the normal five-second busy timeout.
+	var previous int
+	if err := conn.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&previous); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, "PRAGMA busy_timeout=350"); err != nil {
+		return err
+	}
+	defer func() {
+		_, restore := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA busy_timeout=%d", previous))
+		if err == nil {
+			err = restore
+		}
+	}()
+
+	// An explicit BEGIN also rejects a pooled connection that is already
+	// inside an orphan transaction. Never commit someone else's writes.
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`INSERT INTO write_probe(id, bit) VALUES(1, 0)
+		ON CONFLICT(id) DO UPDATE SET bit = 1 - bit`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // Close checkpoints the WAL and closes the database connection.

@@ -14,9 +14,9 @@ type Pinger interface {
 }
 
 // healthPingTimeout caps how long /health waits for the DB to respond.
-// Short enough that monitors get a fast NACK on real wedges; long enough
-// to tolerate a slow query under brief contention.
-const healthPingTimeout = 500 * time.Millisecond
+// Allow time both to queue behind writers and to commit, within the
+// one-second timeout used by local clients.
+const healthPingTimeout = 750 * time.Millisecond
 
 // newHealthHandler returns a handler that reports DB liveness, not just
 // process liveness. Returns 200 with {"status":"ok"} on success; 503 with

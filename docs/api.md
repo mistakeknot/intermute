@@ -2,7 +2,9 @@
 
 ## Health
 
-- `GET /health` -- Health check (unauthenticated, DomainRouter only)
+- `GET /health` -- Unauthenticated on the domain router. The server returns
+  200 after committing a change to a single probe row, or 503 on storage
+  failure or timeout (750 ms). Each successful check writes to the database.
 
 ## Agent Management
 

@@ -1,3 +1,9 @@
+-- One bit toggled by the write probe. Keep it separate from application state.
+CREATE TABLE IF NOT EXISTS write_probe (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  bit INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS events (
   cursor INTEGER PRIMARY KEY AUTOINCREMENT,
   id TEXT NOT NULL,
