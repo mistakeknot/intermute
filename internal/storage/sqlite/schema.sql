@@ -54,11 +54,26 @@ CREATE TABLE IF NOT EXISTS message_recipients (
   kind TEXT NOT NULL DEFAULT 'to',
   read_at TEXT,
   ack_at TEXT,
+  completed_at TEXT,
   injected_at TEXT,
   PRIMARY KEY (project, message_id, agent_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_recipients_agent ON message_recipients(project, agent_id);
+
+CREATE TABLE IF NOT EXISTS message_requests (
+  project TEXT NOT NULL,
+  sender TEXT NOT NULL,
+  recipient TEXT NOT NULL,
+  request_key TEXT NOT NULL,
+  body_sha256 BLOB NOT NULL,
+  metadata_sha256 BLOB NOT NULL,
+  message_id TEXT NOT NULL,
+  cursor INTEGER NOT NULL,
+  PRIMARY KEY (project, sender, recipient, request_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_requests_message ON message_requests(project, message_id);
 
 CREATE TABLE IF NOT EXISTS pending_pokes (
   project TEXT NOT NULL,

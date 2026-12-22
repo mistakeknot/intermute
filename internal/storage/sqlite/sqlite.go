@@ -116,6 +116,11 @@ func applySchema(db *sql.DB) error {
 	if err := migrateMessageRecipientsInjectedAt(db); err != nil {
 		return err
 	}
+	if !tableHasColumn(db, "message_recipients", "completed_at") {
+		if _, err := db.Exec("ALTER TABLE message_recipients ADD COLUMN completed_at TEXT"); err != nil {
+			return fmt.Errorf("migrate recipient completion: %w", err)
+		}
+	}
 	if err := migrateDomainVersions(db); err != nil {
 		return err
 	}
@@ -262,6 +267,9 @@ func (s *Store) AppendEvents(ctx context.Context, evs ...core.Event) ([]uint64, 
 }
 
 func (s *Store) appendEventTx(tx *sql.Tx, ev core.Event) (uint64, error) {
+	if ev.Type == core.EventMessageCreated && ev.Message.ID == "" {
+		ev.Message.ID = uuid.NewString()
+	}
 	if ev.ID == "" {
 		ev.ID = uuid.NewString()
 	}
@@ -295,8 +303,17 @@ func (s *Store) appendEventTx(tx *sql.Tx, ev core.Event) (uint64, error) {
 		return 0, fmt.Errorf("cursor: %w", err)
 	}
 
+	// Legacy agentless events carry no recipient authority.
+	if ev.Agent != "" {
+		switch ev.Type {
+		case core.EventMessageRead, core.EventMessageAck, core.EventMessageCompleted:
+			if err := advanceRecipient(tx, project, ev.Message.ID, ev.Agent, ev.Type, ev.CreatedAt); err != nil {
+				return 0, err
+			}
+		}
+	}
 	if ev.Type == core.EventMessageCreated {
-		if err := s.upsertMessageTx(tx, project, ev.Message); err != nil {
+		if err := s.insertMessageTx(tx, project, ev.Message); err != nil {
 			return 0, err
 		}
 		recipients := ev.Message.To
@@ -380,7 +397,7 @@ func (s *Store) appendEventTx(tx *sql.Tx, ev core.Event) (uint64, error) {
 	return uint64(cursor), nil
 }
 
-func (s *Store) upsertMessageTx(tx *sql.Tx, project string, msg core.Message) error {
+func (s *Store) insertMessageTx(tx *sql.Tx, project string, msg core.Message) error {
 	if project == "" {
 		project = msg.Project
 	}
@@ -405,21 +422,27 @@ func (s *Store) upsertMessageTx(tx *sql.Tx, project string, msg core.Message) er
 	}
 	topic := strings.ToLower(strings.TrimSpace(msg.Topic))
 	transport := string(core.TransportOrDefault(msg.Transport))
-	if _, err := tx.Exec(
+	res, err := tx.Exec(
 		`INSERT INTO messages (project, message_id, thread_id, from_agent, to_json, cc_json, bcc_json, subject, body, importance, ack_required, topic, transport, created_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(project, message_id) DO UPDATE SET thread_id=excluded.thread_id, from_agent=excluded.from_agent, to_json=excluded.to_json, cc_json=excluded.cc_json, bcc_json=excluded.bcc_json, subject=excluded.subject, body=excluded.body, importance=excluded.importance, ack_required=excluded.ack_required, topic=excluded.topic, transport=excluded.transport`,
+		 ON CONFLICT(project, message_id) DO NOTHING`,
 		project, msg.ID, msg.ThreadID, msg.From, string(toJSON), string(ccJSON), string(bccJSON), msg.Subject, msg.Body, msg.Importance, ackRequired, topic, transport, msg.CreatedAt.Format(time.RFC3339Nano),
-	); err != nil {
-		return fmt.Errorf("upsert message: %w", err)
+	)
+	if err != nil {
+		return fmt.Errorf("insert message: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return core.ErrMessageConflict
 	}
 	return nil
 }
 
 // scanMessageRow scans a single row from a messages query into a core.Message.
-// The query must SELECT exactly 15 columns in this order:
+// The query must SELECT exactly 16 columns in this order:
 // cursor, project, message_id, thread_id, from_agent, to_json, cc_json, bcc_json,
-// subject, body, importance, ack_required, topic, transport, created_at.
+// subject, body, importance, ack_required, topic, transport, created_at, recipient state (empty outside an inbox).
 func scanMessageRow(rows *sql.Rows) (core.Message, error) {
 	var (
 		cur                                                                                   int64
@@ -427,9 +450,9 @@ func scanMessageRow(rows *sql.Rows) (core.Message, error) {
 		msgID, threadID, fromAgent, toJSON, ccJSON, bccJSON, subject, body, importance, topic string
 		transport                                                                             string
 		ackRequired                                                                           int
-		createdAt                                                                             string
+		createdAt, status                                                                     string
 	)
-	if err := rows.Scan(&cur, &proj, &msgID, &threadID, &fromAgent, &toJSON, &ccJSON, &bccJSON, &subject, &body, &importance, &ackRequired, &topic, &transport, &createdAt); err != nil {
+	if err := rows.Scan(&cur, &proj, &msgID, &threadID, &fromAgent, &toJSON, &ccJSON, &bccJSON, &subject, &body, &importance, &ackRequired, &topic, &transport, &createdAt, &status); err != nil {
 		return core.Message{}, err
 	}
 	var to, cc, bcc []string
@@ -459,6 +482,7 @@ func scanMessageRow(rows *sql.Rows) (core.Message, error) {
 		AckRequired: ackRequired == 1,
 		CreatedAt:   parsed,
 		Cursor:      uint64(cur),
+		Status:      status,
 	}, nil
 }
 
@@ -487,9 +511,13 @@ func (s *Store) InboxSince(_ context.Context, project, agent string, cursor uint
 	}
 	query := `SELECT i.cursor, i.project, m.message_id, m.thread_id, m.from_agent, m.to_json,
 		COALESCE(m.cc_json, '[]'), COALESCE(m.bcc_json, '[]'), COALESCE(m.subject, ''),
-		m.body, COALESCE(m.importance, ''), COALESCE(m.ack_required, 0), COALESCE(m.topic, ''), COALESCE(m.transport, 'async'), m.created_at
+		m.body, COALESCE(m.importance, ''), COALESCE(m.ack_required, 0), COALESCE(m.topic, ''), COALESCE(m.transport, 'async'), m.created_at,
+	 CASE WHEN r.completed_at IS NOT NULL THEN 'completed'
+	      WHEN r.ack_at IS NOT NULL THEN 'accepted'
+	      WHEN r.read_at IS NOT NULL THEN 'read' ELSE 'recorded' END
 	 FROM inbox_index i
 	 JOIN messages m ON m.project = i.project AND m.message_id = i.message_id
+	 LEFT JOIN message_recipients r ON r.project=i.project AND r.message_id=i.message_id AND r.agent_id=i.agent
 	 WHERE i.agent = ? AND i.cursor > ?`
 	args := []any{agent, cursor}
 	if project != "" {
@@ -513,7 +541,7 @@ func (s *Store) InboxSince(_ context.Context, project, agent string, cursor uint
 func (s *Store) ThreadMessages(_ context.Context, project, threadID string, cursor uint64) ([]core.Message, error) {
 	query := `SELECT MAX(i.cursor) AS cursor, m.project, m.message_id, m.thread_id, m.from_agent, m.to_json,
 		COALESCE(m.cc_json, '[]'), COALESCE(m.bcc_json, '[]'), COALESCE(m.subject, ''),
-		m.body, COALESCE(m.importance, ''), COALESCE(m.ack_required, 0), COALESCE(m.topic, ''), COALESCE(m.transport, 'async'), m.created_at
+		m.body, COALESCE(m.importance, ''), COALESCE(m.ack_required, 0), COALESCE(m.topic, ''), COALESCE(m.transport, 'async'), m.created_at, ''
 	 FROM inbox_index i
 	 JOIN messages m ON m.project = i.project AND m.message_id = i.message_id
 	 WHERE m.project = ? AND m.thread_id = ? AND i.cursor > ?
@@ -592,7 +620,7 @@ func (s *Store) TopicMessages(_ context.Context, project, topic string, cursor u
 	rows, err := s.db.Query(
 		`SELECT m.rowid, m.project, m.message_id, m.thread_id, m.from_agent, m.to_json,
 			COALESCE(m.cc_json, '[]'), COALESCE(m.bcc_json, '[]'), COALESCE(m.subject, ''),
-			m.body, COALESCE(m.importance, ''), COALESCE(m.ack_required, 0), COALESCE(m.topic, ''), COALESCE(m.transport, 'async'), m.created_at
+			m.body, COALESCE(m.importance, ''), COALESCE(m.ack_required, 0), COALESCE(m.topic, ''), COALESCE(m.transport, 'async'), m.created_at, ''
 		 FROM messages m
 		 WHERE m.project = ? AND m.topic = ? AND m.rowid > ?
 		 ORDER BY m.rowid ASC LIMIT ?`,
@@ -1536,55 +1564,43 @@ func (s *Store) insertRecipientsTx(tx *sql.Tx, project, messageID string, agents
 	return nil
 }
 
-// MarkRead marks a message as read by a specific recipient
-func (s *Store) MarkRead(_ context.Context, project, messageID, agentID string) error {
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	res, err := s.db.Exec(
-		`UPDATE message_recipients SET read_at = ? WHERE project = ? AND message_id = ? AND agent_id = ? AND read_at IS NULL`,
-		now, project, messageID, agentID,
-	)
+// Set milestones once. An acknowledgment implies read and completion implies
+// acceptance. Late or repeated legacy actions cannot lower the state.
+func advanceRecipient(db interface {
+	Exec(string, ...any) (sql.Result, error)
+}, project, messageID, agentID string, action core.EventType, at time.Time) error {
+	now := at.UTC().Format(time.RFC3339Nano)
+	res, err := db.Exec(`UPDATE message_recipients SET
+		read_at=COALESCE(read_at,ack_at,?),
+		ack_at=CASE WHEN ? THEN COALESCE(ack_at,?) ELSE ack_at END,
+		completed_at=CASE WHEN ? THEN COALESCE(completed_at,?) ELSE completed_at END
+		WHERE project=? AND message_id=? AND agent_id=?`,
+		now, action != core.EventMessageRead, now, action == core.EventMessageCompleted, now, project, messageID, agentID)
 	if err != nil {
-		return fmt.Errorf("mark read: %w", err)
+		return fmt.Errorf("advance recipient: %w", err)
 	}
-	rows, _ := res.RowsAffected()
-	if rows == 0 {
-		// Either already read or not a recipient - check if recipient exists
-		var exists int
-		s.db.QueryRow(`SELECT 1 FROM message_recipients WHERE project = ? AND message_id = ? AND agent_id = ?`,
-			project, messageID, agentID).Scan(&exists)
-		if exists == 0 {
-			return fmt.Errorf("agent %s is not a recipient of message %s", agentID, messageID)
-		}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return core.ErrNotRecipient
 	}
 	return nil
 }
 
-// MarkAck marks a message as acknowledged by a specific recipient
+func (s *Store) MarkRead(_ context.Context, project, messageID, agentID string) error {
+	return advanceRecipient(s.db, project, messageID, agentID, core.EventMessageRead, time.Now())
+}
+
 func (s *Store) MarkAck(_ context.Context, project, messageID, agentID string) error {
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	res, err := s.db.Exec(
-		`UPDATE message_recipients SET ack_at = ? WHERE project = ? AND message_id = ? AND agent_id = ? AND ack_at IS NULL`,
-		now, project, messageID, agentID,
-	)
-	if err != nil {
-		return fmt.Errorf("mark ack: %w", err)
-	}
-	rows, _ := res.RowsAffected()
-	if rows == 0 {
-		var exists int
-		s.db.QueryRow(`SELECT 1 FROM message_recipients WHERE project = ? AND message_id = ? AND agent_id = ?`,
-			project, messageID, agentID).Scan(&exists)
-		if exists == 0 {
-			return fmt.Errorf("agent %s is not a recipient of message %s", agentID, messageID)
-		}
-	}
-	return nil
+	return advanceRecipient(s.db, project, messageID, agentID, core.EventMessageAck, time.Now())
 }
 
 // RecipientStatus returns the read/ack status for all recipients of a message
 func (s *Store) RecipientStatus(_ context.Context, project, messageID string) (map[string]*core.RecipientStatus, error) {
 	rows, err := s.db.Query(
-		`SELECT agent_id, kind, read_at, ack_at FROM message_recipients WHERE project = ? AND message_id = ?`,
+		`SELECT agent_id, kind, COALESCE(read_at,ack_at), ack_at, completed_at FROM message_recipients WHERE project = ? AND message_id = ?`,
 		project, messageID,
 	)
 	if err != nil {
@@ -1595,10 +1611,10 @@ func (s *Store) RecipientStatus(_ context.Context, project, messageID string) (m
 	result := make(map[string]*core.RecipientStatus)
 	for rows.Next() {
 		var (
-			agentID, kind string
-			readAt, ackAt sql.NullString
+			agentID, kind              string
+			readAt, ackAt, completedAt sql.NullString
 		)
-		if err := rows.Scan(&agentID, &kind, &readAt, &ackAt); err != nil {
+		if err := rows.Scan(&agentID, &kind, &readAt, &ackAt, &completedAt); err != nil {
 			return nil, fmt.Errorf("scan recipient: %w", err)
 		}
 		status := &core.RecipientStatus{
@@ -1612,6 +1628,10 @@ func (s *Store) RecipientStatus(_ context.Context, project, messageID string) (m
 		if ackAt.Valid {
 			t, _ := time.Parse(time.RFC3339Nano, ackAt.String)
 			status.AckAt = &t
+		}
+		if completedAt.Valid {
+			t, _ := time.Parse(time.RFC3339Nano, completedAt.String)
+			status.CompletedAt = &t
 		}
 		result[agentID] = status
 	}
@@ -1640,7 +1660,7 @@ func (s *Store) InboxCounts(_ context.Context, project, agentID string) (total i
 
 	// Unread count from message_recipients (where read_at IS NULL)
 	if err := tx.QueryRow(
-		`SELECT COUNT(*) FROM message_recipients WHERE project = ? AND agent_id = ? AND read_at IS NULL`,
+		`SELECT COUNT(*) FROM message_recipients WHERE project = ? AND agent_id = ? AND read_at IS NULL AND ack_at IS NULL`,
 		project, agentID,
 	).Scan(&unread); err != nil {
 		return 0, 0, fmt.Errorf("count unread: %w", err)

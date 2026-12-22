@@ -132,7 +132,7 @@ func (s *Service) handleThreadMessages(w http.ResponseWriter, r *http.Request) {
 			Project:   m.Project,
 			From:      m.From,
 			To:        m.To,
-			Body:      m.Body,
+			Body:      readBody(r, m),
 			CreatedAt: m.CreatedAt.Format(time.RFC3339Nano),
 			Cursor:    m.Cursor,
 		})

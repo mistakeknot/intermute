@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"fmt"
 	"time"
 )
@@ -8,10 +9,16 @@ import (
 type EventType string
 
 const (
-	EventMessageCreated EventType = "message.created"
-	EventMessageAck     EventType = "message.ack"
-	EventMessageRead    EventType = "message.read"
-	EventAgentHeartbeat EventType = "agent.heartbeat"
+	EventMessageCreated   EventType = "message.created"
+	EventMessageAck       EventType = "message.ack"
+	EventMessageRead      EventType = "message.read"
+	EventMessageCompleted EventType = "message.completed"
+	EventAgentHeartbeat   EventType = "agent.heartbeat"
+)
+
+var (
+	ErrNotRecipient    = errors.New("not a message recipient")
+	ErrMessageConflict = errors.New("message ID or request key already in use")
 )
 
 type Attachment struct {
@@ -69,10 +76,11 @@ type Agent struct {
 
 // RecipientStatus tracks read/ack status for a message recipient
 type RecipientStatus struct {
-	AgentID string     // Recipient agent name
-	Kind    string     // to, cc, or bcc
-	ReadAt  *time.Time // When the recipient read the message
-	AckAt   *time.Time // When the recipient acknowledged the message
+	AgentID     string     // Recipient agent name
+	Kind        string     // to, cc, or bcc
+	ReadAt      *time.Time // When the recipient read the message
+	AckAt       *time.Time // When the recipient acknowledged the message
+	CompletedAt *time.Time
 }
 
 // IsRead returns true if the recipient has read the message

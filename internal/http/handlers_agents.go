@@ -216,6 +216,12 @@ func (s *Service) handleRegisterAgent(w http.ResponseWriter, r *http.Request) {
 		req.Name = names.Generate()
 	}
 	info, _ := auth.FromContext(r.Context())
+	// Session reuse rotates the target's token. A session ID alone is
+	// insufficient proof of ownership when identities are enforced.
+	if info.RequireAgentToken && strings.TrimSpace(req.SessionID) != "" {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
 	if info.Mode == auth.ModeAPIKey {
 		if strings.TrimSpace(req.Project) == "" {
 			w.WriteHeader(http.StatusBadRequest)

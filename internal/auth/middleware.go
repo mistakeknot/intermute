@@ -13,13 +13,15 @@ type Mode string
 const (
 	ModeLocalhost Mode = "localhost"
 	ModeAPIKey    Mode = "api_key"
+	ModeDigest    Mode = "digest"
 )
 
 type Info struct {
-	Mode      Mode
-	Project   string
-	AgentID   string
-	Localhost bool
+	Mode              Mode
+	Project           string
+	AgentID           string
+	Localhost         bool
+	RequireAgentToken bool
 }
 
 type contextKey struct{}
@@ -46,33 +48,55 @@ func Middleware(ring *Keyring, lookupToken ...TokenLookup) func(http.Handler) ht
 			agentID := strings.TrimSpace(r.Header.Get("X-Agent-ID"))
 			agentToken := strings.TrimSpace(r.Header.Get("X-Agent-Token"))
 
-			// Token-bound identity verification (applies to both code paths)
+			// Check digest credentials before the localhost shortcut. They confer
+			// only one read operation and cannot be combined with agent authority.
+			key := bearerKey(r)
+			if project, ok := ring.digestProjects[key]; ok {
+				agent, action, found := strings.Cut(strings.TrimPrefix(r.URL.Path, "/api/inbox/"), "/")
+				if r.Method != http.MethodGet || !strings.HasPrefix(r.URL.Path, "/api/inbox/") ||
+					!found || agent == "" || agent == "pokes" || action != "stale-acks" ||
+					agentID != "" || agentToken != "" || (r.URL.Query().Has("project") && r.URL.Query().Get("project") != project) {
+					writeForbidden(w, "digest key is restricted to project stale acknowledgments")
+					return
+				}
+				info := Info{Mode: ModeDigest, Project: project}
+				next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), contextKey{}, info)))
+				return
+			}
+			if ring.RequireAgentToken && (lookup == nil || agentID == "" || agentToken == "") {
+				writeForbidden(w, "registered agent required")
+				return
+			}
 			if lookup != nil && agentToken != "" {
-				if err := verifyAgentToken(r.Context(), lookup, agentID, agentToken); err != nil {
+				if err := verifyAgentToken(r.Context(), lookup, agentID, agentToken, ring.RequireAgentToken); err != nil {
 					writeForbidden(w, err.Error())
 					return
 				}
 			}
 
-			if ring.AllowLocalhostWithoutAuth && isLocalRequest(r) {
-				next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), contextKey{}, Info{Mode: ModeLocalhost, AgentID: agentID, Localhost: true})))
-				return
+			info := Info{AgentID: agentID, RequireAgentToken: ring.RequireAgentToken}
+			if ring.AllowLocalhostWithoutAuth && isLocalRequest(r) && (!ring.RequireAgentToken || key == "") {
+				info.Mode, info.Localhost = ModeLocalhost, true
+			} else {
+				project, ok := ring.ProjectForKey(key)
+				if key == "" || !ok {
+					writeUnauthorized(w)
+					return
+				}
+				info.Mode, info.Project = ModeAPIKey, project
 			}
-			project, ok := authorize(r, ring)
-			if !ok {
-				writeUnauthorized(w)
-				return
-			}
-			info := Info{Mode: ModeAPIKey, Project: project, AgentID: agentID, Localhost: false}
 			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), contextKey{}, info)))
 		})
 	}
 }
 
 // verifyAgentToken checks that X-Agent-Token is bound to X-Agent-ID.
-func verifyAgentToken(ctx context.Context, lookup TokenLookup, agentID, token string) error {
+func verifyAgentToken(ctx context.Context, lookup TokenLookup, agentID, token string, strict bool) error {
 	registered, err := lookup(ctx, token)
 	if err != nil {
+		if strict {
+			return &identityError{msg: "registered agent required"}
+		}
 		// Token not found — let it pass (could be pre-upgrade agent)
 		return nil
 	}
@@ -96,20 +120,13 @@ func writeForbidden(w http.ResponseWriter, msg string) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
 }
 
-func authorize(r *http.Request, ring *Keyring) (string, bool) {
+func bearerKey(r *http.Request) string {
 	header := strings.TrimSpace(r.Header.Get("Authorization"))
-	if header == "" {
-		return "", false
-	}
 	parts := strings.SplitN(header, " ", 2)
 	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
-		return "", false
+		return ""
 	}
-	key := strings.TrimSpace(parts[1])
-	if key == "" {
-		return "", false
-	}
-	return ring.ProjectForKey(key)
+	return strings.TrimSpace(parts[1])
 }
 
 func writeUnauthorized(w http.ResponseWriter) {
