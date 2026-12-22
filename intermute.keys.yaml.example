@@ -1,4 +1,6 @@
 default_policy:
+  # Register agents in a named project before requiring both agent headers.
+  require_agent_token: false
   allow_localhost_without_auth: true
   # allow_localhost_without_auth: false  # shared host: every caller, including localhost, must present a project bearer key
 
@@ -6,3 +8,7 @@ projects:
   myproject:
     keys:
       - "replace-with-a-long-random-secret"
+    # Separate bearer credentials for GET /api/inbox/{agent}/stale-acks only.
+    digest_keys: []
+    # Async clients set request_key when sending, use envelope=true on reads
+    # and POST /api/messages/{id}/state to record recipient progress.

@@ -51,6 +51,7 @@ Full reference with request/response shapes: [docs/api.md](docs/api.md).
 | `POST /api/agents/{id}/heartbeat`, `PATCH /api/agents/{id}/metadata`, `.../policy` | Keep-alive, metadata merge, contact policy |
 | `POST /api/messages` | Send a message (to/cc/bcc, topic, ack_required) |
 | `POST /api/messages/{id}/ack`, `.../read` | Acknowledge / mark a message read |
+| `POST /api/messages/{id}/state` | Advance the recipient to read, accepted or completed |
 | `GET /api/inbox/{agent}` | Fetch inbox (cursor-based pagination) |
 | `GET /api/inbox/{agent}/counts`, `.../stale-acks` | Inbox counts / overdue acks |
 | `GET /api/threads` | List and fetch message threads |
@@ -63,9 +64,27 @@ Full reference with request/response shapes: [docs/api.md](docs/api.md).
 | `/api/specs`, `/api/epics`, `/api/stories`, `/api/tasks`, `/api/insights`, `/api/sessions`, `/api/cujs` | Domain entity CRUD (list/create/get/update/delete) |
 | `WS /ws/agents/{id}` | Real-time message delivery |
 
+## Durable inbox
+
+Send an async message with a stable `request_key` and retry the same JSON if the
+response is lost. The server returns the original message ID and cursor, even if
+contact policies have since changed. Reusing a key for a different body or
+different delivery details with an overlapping recipient returns 409.
+
+Use `envelope=true` on inbox, stale acknowledgment, thread or topic reads to
+frame peer text as untrusted data. Reading the inbox leaves the message recorded.
+Send `{"state":"accepted"}` to `POST /api/messages/{id}/state` when taking
+responsibility, then send `{"state":"completed"}` when finished.
+
 ## Auth
 
-Loopback callers are trusted as members of the project: localhost requests need no key by default, and any local process can claim to be any agent by setting `X-Agent-ID`. An agent's identity is verified only when it also presents the token it got back from registering, as `X-Agent-Token`. Non-localhost requests always require `Authorization: Bearer <key>` with a project scope.
+By default, loopback callers can claim an agent ID without a registration token.
+Remote callers need a project bearer key. Before enabling
+`default_policy.require_agent_token`, register agents in a named project and
+save their IDs and tokens securely. With strict mode enabled, clients must send
+`X-Agent-ID` and `X-Agent-Token` even on loopback. For a read-only overdue
+digest, configure separate `digest_keys` under the project and use one as a
+bearer key only on the stale acknowledgment endpoint.
 
 Keys are loaded from `INTERMUTE_KEYS_FILE` or `./intermute.keys.yaml`. If neither exists, the server bootstraps a dev key on startup. On a shared host, set `allow_localhost_without_auth: false` in the keys file (see `intermute.keys.yaml.example`) and give every client a project key -- see [SECURITY.md](SECURITY.md) for the full trust boundary.
 
