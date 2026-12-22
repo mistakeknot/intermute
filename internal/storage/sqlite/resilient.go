@@ -41,7 +41,7 @@ func (r *ResilientStore) CircuitBreakerState() string {
 
 func (r *ResilientStore) AppendEvent(ctx context.Context, ev storage.Event) (uint64, error) {
 	var result uint64
-	err := r.messageWrite(func() error {
+	err := r.messageOperation(func() error {
 		var innerErr error
 		result, innerErr = r.inner.AppendEvent(ctx, ev)
 		return innerErr
@@ -51,7 +51,7 @@ func (r *ResilientStore) AppendEvent(ctx context.Context, ev storage.Event) (uin
 
 func (r *ResilientStore) AppendEvents(ctx context.Context, evs ...storage.Event) ([]uint64, error) {
 	var result []uint64
-	err := r.messageWrite(func() error {
+	err := r.messageOperation(func() error {
 		var innerErr error
 		result, innerErr = r.inner.AppendEvents(ctx, evs...)
 		return innerErr

@@ -307,13 +307,13 @@ func (s *Store) appendEventTx(tx *sql.Tx, ev core.Event) (uint64, error) {
 	if ev.Agent != "" {
 		switch ev.Type {
 		case core.EventMessageRead, core.EventMessageAck, core.EventMessageCompleted:
-			if err := advanceRecipient(tx, project, ev.Message.ID, ev.Agent, ev.Type, ev.CreatedAt); err != nil {
+			if err := advanceRecipient(tx, project, ev.Message.ID, ev.Agent, ev.Type, ev.CreatedAt); err != nil && !(ev.Legacy && err == core.ErrNotRecipient) {
 				return 0, err
 			}
 		}
 	}
 	if ev.Type == core.EventMessageCreated {
-		if err := s.insertMessageTx(tx, project, ev.Message); err != nil {
+		if err := s.insertMessageTx(tx, project, ev.Message, ev.Legacy); err != nil {
 			return 0, err
 		}
 		recipients := ev.Message.To
@@ -397,7 +397,7 @@ func (s *Store) appendEventTx(tx *sql.Tx, ev core.Event) (uint64, error) {
 	return uint64(cursor), nil
 }
 
-func (s *Store) insertMessageTx(tx *sql.Tx, project string, msg core.Message) error {
+func (s *Store) insertMessageTx(tx *sql.Tx, project string, msg core.Message, legacy bool) error {
 	if project == "" {
 		project = msg.Project
 	}
@@ -425,8 +425,14 @@ func (s *Store) insertMessageTx(tx *sql.Tx, project string, msg core.Message) er
 	res, err := tx.Exec(
 		`INSERT INTO messages (project, message_id, thread_id, from_agent, to_json, cc_json, bcc_json, subject, body, importance, ack_required, topic, transport, created_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(project, message_id) DO NOTHING`,
-		project, msg.ID, msg.ThreadID, msg.From, string(toJSON), string(ccJSON), string(bccJSON), msg.Subject, msg.Body, msg.Importance, ackRequired, topic, transport, msg.CreatedAt.Format(time.RFC3339Nano),
+		 ON CONFLICT(project, message_id) DO UPDATE SET
+		   thread_id=excluded.thread_id, from_agent=excluded.from_agent, to_json=excluded.to_json,
+		   cc_json=excluded.cc_json, bcc_json=excluded.bcc_json, subject=excluded.subject,
+		   body=excluded.body, importance=excluded.importance, ack_required=excluded.ack_required,
+		   topic=excluded.topic, transport=excluded.transport
+		 WHERE ? AND NOT EXISTS (SELECT 1 FROM message_requests r
+		   WHERE r.project=messages.project AND r.message_id=messages.message_id)`,
+		project, msg.ID, msg.ThreadID, msg.From, string(toJSON), string(ccJSON), string(bccJSON), msg.Subject, msg.Body, msg.Importance, ackRequired, topic, transport, msg.CreatedAt.Format(time.RFC3339Nano), legacy,
 	)
 	if err != nil {
 		return fmt.Errorf("insert message: %w", err)

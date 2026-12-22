@@ -47,7 +47,29 @@ type Message struct {
 	Cursor      uint64
 }
 
+// DistinctRecipients preserves first occurrence and To, CC, BCC precedence.
+// Keep the original lists intact for hashing a keyed request.
+func (m Message) DistinctRecipients() Message {
+	seen := make(map[string]bool)
+	distinct := func(ids []string) []string {
+		var out []string
+		for _, id := range ids {
+			if !seen[id] {
+				out = append(out, id)
+				seen[id] = true
+			}
+		}
+		return out
+	}
+	m.To = distinct(m.To)
+	m.CC = distinct(m.CC)
+	m.BCC = distinct(m.BCC)
+	return m
+}
+
 type Event struct {
+	// Legacy permits the original unkeyed send and best-effort read/ack semantics.
+	Legacy    bool
 	ID        string
 	Type      EventType
 	Agent     string
